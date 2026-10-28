@@ -38,9 +38,9 @@ A runsc binary or a runtime entry is not availability. The profile starts a smal
 
 The probe reads the runtime entry and records `platform`. `systrap` is the default; `ptrace` is deprecated upstream and may be removed; use it only where systrap does not run on the host kernel. `kvm` is refused where `/dev/kvm` is absent. Any other value is refused too (`isolation.platform_unsupported`).
 
-The level is unavailable (`E678`, reason `isolation.runtime_flag_denied`) when the runsc entry carries any of `--network=host`, `--host-uds`, `--host-fifo`, `--net-raw`, `--allow-flag-override`, `--ignore-cgroups`, `--rootless`, `--file-access=shared`, `--nvproxy`, `--nvproxy-docker`, `--tpuproxy`, `--profile`, `--fsgofer-host-uds` or a `--TESTONLY-*` flag. The first group opens the sandbox to the host; `--ignore-cgroups` would drop the pids, memory and CPU limits. The profile refuses them rather than stripping them, because the daemon would still pass them to runsc. A flag is matched by presence in every spelling the Go flag package accepts, so `--net-raw=false` is refused as well.
+The runtime argument allow list accepts only `--platform`, `--debug-log` and `--strace` (including single-dash spellings). String values can follow `=` or occupy the next argument; the boolean `strace` accepts a bare flag or `=true`/`=false`. Unknown flags, positional arguments and malformed values make the level unavailable (`E678`, reason `isolation.runtime_flag_denied`). Host-access flags and flags that drop resource limits remain refused, even with a false value. The profile refuses arguments rather than stripping them, because the daemon would still pass them to runsc.
 
-The deny list is not a complete list of unsafe flags. The entry is judged only as far as this profile can read it: an entry with a key other than `path`, `runtimeArgs` and `status` is refused, and so is an entry with no `path`. A containerd shim runtime (`runtimeType`, `options`) keeps its settings in a file the profile does not read, and `docker info` does not show those keys, so such a runtime appears as an entry without a path. `runsc install` always writes a path. The runtime table is read on every check, so a daemon reload that adds a denied argument is seen on the next check. Only the real start is remembered (for a minute, per runtime entry), and concurrent checks share one start. A change made between a check and the `docker run` is not seen; changing the daemon configuration needs root, which already owns the host.
+The entry is judged only as far as this profile can read it: an entry with a key other than `path`, `runtimeArgs` and `status` is refused, and so is an entry with no `path`. A containerd shim runtime (`runtimeType`, `options`) keeps its settings in a file the profile does not read, and `docker info` does not show those keys, so such a runtime appears as an entry without a path. `runsc install` always writes a path. The runtime table is read on every check, so a daemon reload that adds a denied argument is seen on the next check. Only the real start is remembered (for a minute, per runtime entry), and concurrent checks share one start. A change made between a check and the `docker run` is not seen; changing the daemon configuration needs root, which already owns the host.
 
 The probe asks the local daemon: a Docker context that points at a remote host is not supported.
 
@@ -313,6 +313,24 @@ nself ci runs approve <run> [--sha <sha>] [--spend] [--json]
 - The admission step reads only stored run facts inside the admission transaction (no network), so a push that lands between approval and lease returns the run to pending instead of leasing a SHA nobody approved.
 
 Handoff: `source.Binding`, `source.VoidReasons` and `source.RequiresApproval` are the pure rules (`internal/trust/source/approval.go`); the rows live in `internal/store/trust_approvals.go` (`trust_run_facts`, `trust_approvals`). The source hook records the facts with `Store.RecordApprovalFacts` (not yet wired: see the Epic Invalidations).
+
+## The production boundary
+
+CI work stays off the machines that run production, and off a coordinator host that is not isolated enough. Two rules apply, and every refusal carries error code `E689` with the reason `boundary.deploy_host`, `boundary.override_minimum` or `boundary.coordinator_host`.
+
+| Where the job would run | Rule | Reason when refused |
+|---|---|---|
+| A node whose host is in a project's deploy inventory | Takes no CI work at all | `boundary.deploy_host` |
+| The same node, added with `nself ci nodes add --allow-deploy-host` | Takes only `owner` or `internal` jobs, at isolation `vm` or stronger, with no `release` or `deploy` secret class | `boundary.override_minimum` |
+| The host of a TEAM coordinator | Needs isolation `vm` or stronger for every job | `boundary.coordinator_host` |
+| The host of a PERSONAL coordinator | Needs isolation `vm` or stronger for `collaborator` and `untrusted` jobs; the operator's own `owner` and `internal` jobs keep their normal minimums | `boundary.coordinator_host` |
+
+Details:
+
+- The override needs an interactive terminal and the node id typed back. Each placement on an overridden deploy host writes a `placement.deploy_host_override` audit row, and the job itself is raised to `vm` there, not only the node's declared level.
+- The deploy-host rule checks the job's secret classes, not the job kind. A release-kind job that asks for no `release` or `deploy` secret is not refused by this rule (D-1251).
+- Matching is done from the deploy inventory on the coordinator, never from what a node says about itself.
+- `E689` fix: run the job on a node that is not a deploy host, or on one you overrode with owner or internal work at `vm` or stronger and no release or deploy secrets. On a coordinator host, run collaborator and untrusted work elsewhere, or move the coordinator to a VM.
 
 ## Roles, tokens and the audit log
 
