@@ -118,7 +118,7 @@ No image is shipped and a tag without a digest is refused: the level reports `is
 
 ## Network scopes
 
-A job runs under one scope. An undeclared scope takes the default of its trust class: `owner` and `internal` get `lan`, `collaborator` gets `internet`, `untrusted` gets `restricted`. An untrusted job that declares `lan` or `privileged` is refused (`E680`), before any resource exists.
+A job runs under one scope. An undeclared scope takes the default of its trust class: `owner` and `internal` get `lan`, `collaborator` gets `internet`, `untrusted` gets `restricted`. An untrusted job that declares `lan` or `privileged` is refused (`E679`), before any resource exists.
 
 | Scope | What the job can reach |
 |---|---|
@@ -402,10 +402,46 @@ Without a known-good backup and its KEK, this procedure cannot recover the chain
 
 What the chain does not give you: it detects an edit that was not recomputed. Someone who can write the database and recompute every later row defeats it; the TEAM checkpoint detects that (see Signed evidence, revocation and the audit checkpoint). A PERSONAL coordinator has neither a checkpoint nor a second writer to guard against, so the chain there is a tidy record, not evidence. Someone who can write the database can also clear heads and let the next `Append` re-chain them; that counts as a database writer too. (Removing the newest rows is caught by the seq check above, but only until the counter itself is edited.)
 
-Handoff for later Tickets: `roles.Authorize(ctx, actor, role, project)` and `roles.AuthorizeAction(ctx, actor, action, project)` are the calls a route makes; `WithAuthor(ctx, id)` carries a run's author for `run.approve`. Both write one `authorize` row per release- or admin-level decision (allowed or refused, an unknown role included) and none for member-level reads, so a mutation that writes its own row records two rows for one request. The `serve admin` commands write only their own mutation row and do not audit failed validation, failed token or certificate sign-in, or the local operator's own reads. The non-author rule for `run.approve` compares principal ids (an audit label such as `token:tok-1:bob` names `bob`); the local operator is exempt only on a PERSONAL coordinator, where it is the only person; on a TEAM coordinator it is refused as `self_approval` for a run it authored.
+Handoff for later Tickets: `roles.Authorize(ctx, actor, role, project)` and `roles.AuthorizeAction(ctx, actor, action, project)` are the calls a route makes; `WithAuthor(ctx, id)` carries a run's author for `run.approve`. Both write one `authorize` row per release- or admin-level decision (allowed or refused, an unknown role included) and none for member-level reads, so a mutation that writes its own row records two rows for one request. That two-row pattern is the design: the `authorize` row is the decision and exists whether or not the mutation follows (a refusal never reaches a mutation row), and the mutation row is written first and fails closed. A refused token or certificate sign-in writes a `signin.fail` row (`token:unknown`, `token:<id>:<principal>`, `user:<id>` or `certificate:unknown` as the actor, the reason key and the peer address in the detail, never the token). It is rate limited: one row per peer and kind per 30 seconds, at most 20 rows per 30 seconds across all peers, and the next row says how many were held back (`suppressed=N`). A refused `serve admin` mutation (a validation or role refusal) writes one `<action>.refused` row (`roles.grant.refused`, `roles.revoke.refused`, `token.issue.refused`, `token.revoke.refused`) with the reason key. The `serve admin` commands otherwise write only their own mutation row and do not audit the local operator's own reads. The non-author rule for `run.approve` compares principal ids (an audit label such as `token:tok-1:bob` names `bob`); the local operator is exempt only on a PERSONAL coordinator, where it is the only person; on a TEAM coordinator it is refused as `self_approval` for a run it authored.
 
 Wiring left to the coordinator process (P7-NODE-10 and P7-TRUST-26): start `audit.Log.RunSealer` (60 s) so rows other packages write get sealed, call `audit.SetScanner(run.Redactions)` before its first `Append` or `AppendTx` (the `serve admin` commands do this themselves), and resolve an Actor per request, not per connection. `store.CertSubjectPut` has no caller until the command that issues user certificates records their subject.
 
+
+## Evidence gate acceptance (E685)
+
+The coordinator judges every evidence document against a `Gate` built from its own protected policy and the current checkout; nothing in the gate comes from the document being judged. `attest.GateAccept(ev, g)` returns every reason the evidence fails, in a fixed order; an empty list means the evidence is accepted. `attest.GateAcceptDocument(doc, g)` decodes raw bytes and judges them in one step so a registered remote verifier sees the exact bytes once; it refuses documents with duplicate JSON keys. Both are pure and fail-closed: an empty or unknown gate field never matches, unknown freshness is stale, and a zero `Gate` accepts nothing. Adhoc and drill pipelines never satisfy a gate. Self-reported evidence passes only a default-class gate whose operator policy admitted it, never a release gate.
+
+When the gate refuses, the error carries code `E685` ("evidence rejected") and one or more of these stable reason keys. A consumer branches on them, so a key is never renamed or reused:
+
+| Reason | Meaning |
+|---|---|
+| `evidence.invalid` | the document is empty or over the size limit, fails the schema, repeats a JSON key, has an unknown field, enum value or producer kind, a malformed revision, or contradicts itself (binding, counts, producer against signature kind, a `pass` the checks do not support) |
+| `evidence.repo_mismatch` | the document's repository id is empty or does not match the gate's repository id |
+| `evidence.revision_mismatch` | the document's revision is empty or does not match the gate's exact revision |
+| `evidence.policy_mismatch` | the document's policy digest is empty or does not match the gate's policy digest |
+| `evidence.jobs_mismatch` | the gate requires at least one job and the evidence omits a required job, or the gate requires no jobs (a gate that requires nothing cannot be satisfied) |
+| `evidence.stale` | the gate's `Current` input digests are nil (unknown), or the evidence's freshness relative to those digests is not `current` |
+| `evidence.unbound` | the evidence's binding state is not `bound` or its worktree state is not `clean` |
+| `evidence.adhoc` | the evidence's pipeline kind is neither `default` nor `named` (adhoc and drill pipelines never gate) |
+| `evidence.trust_below_min` | the evidence's source trust ranks below the gate's minimum trust class, or either value is unknown |
+| `evidence.self_reported_not_admitted` | the evidence is self-reported and the gate is a release gate or the operator policy did not admit self-reported evidence |
+| `evidence.signature_unverifiable` | the evidence is signed-remote and the signature, key or document failed verification (see the E686 signature table below for sub-reasons) |
+| `evidence.selection_partial` | the gate demands full selection (release gates always do) and the evidence's selection mode is not `full` |
+| `evidence.not_passing` | the evidence's overall result is not `pass`, or a required job's checks include a non-passing result |
+
+### Producer admission
+
+The gate treats each producer kind differently. `coordinator-recorded` evidence is accepted without further checks (the coordinator wrote it). `signed-remote` evidence is verified against the re-marshalled or raw document bytes using the node registry's pinned keys; any failure yields `evidence.signature_unverifiable`. `self-reported` evidence is accepted only when the gate is default-class and the operator-scope policy set `AllowSelfReported`; a release gate or a missing admission yields `evidence.self_reported_not_admitted`. An unknown producer kind yields `evidence.invalid`.
+
+### Release selection
+
+A gate whose `Class` is anything other than `default` (the constant `release` included) or that sets `FullSelection: true` demands `selection.mode: full`. Evidence produced by a partial selection (for example a skip or subset run) is refused with `evidence.selection_partial`. Full selection is the only thing `FullSelection: true` adds: a default-class gate that sets it still accepts fully selected self-reported evidence when the operator policy set `AllowSelfReported`. Only a release-class gate (any `Class` other than `default`) refuses self-reported evidence regardless of operator policy.
+
+### Known limits
+
+- The gate reads the coordinator's own store; evidence read from a job's worktree proves nothing about who wrote the file.
+- A zero `Gate` (no repo, no revision, no policy digest, no required jobs) accepts nothing; callers must build a complete gate from protected policy.
+- Freshness depends on `Gate.Current`; a nil `Current` makes every document stale. The caller sets `Current` from the live checkout and input digests at the moment of judgment.
 
 ## Signed evidence, revocation and the audit checkpoint
 
@@ -423,6 +459,10 @@ A node that is signing eligible signs the evidence of every job it runs. The sig
 | `ledger_unavailable` | the coordinator store could not be read (a refusal, never a pass) |
 
 A node signs only if its agent state directory holds an empty file named `signing-eligible` (a regular file, not a symlink, not writable by group or other). Create it, or let provisioning create it, only on a node whose jobs cannot read the node key: a separate job UID, a user namespace or a container. Without the file results carry no signature and count as unsigned. The coordinator's `signing_eligible` fact decides regardless of the file. A node key that was rotated away no longer verifies old evidence; a revoked key stays revoked (the id is derived from the key).
+
+The coordinator also checks the signature of a result frame before it settles the attempt from the frame. A frame that carries a signature the registry does not verify (unknown, revoked or wrong key, a node that did not hold the lease, a node that is not signing eligible, a replay) ends the attempt `lost`, which counts against the node and takes the infra retry; it never settles as a pass. An unsigned frame is still accepted, because a node without the marker file completes unsigned, and the release gate refuses unsigned remote evidence. A result a node reports as an infra failure, and a cancel the run did not ask for (a drain or an agent self-cancel), also end the attempt `lost` and take the infra retry; a cancel the run asked for settles as cancelled.
+
+The runner and coordinator ids in public provenance, evidence and statuses are pseudonyms: `runner-` or `coordinator-` and 12 hex characters of an HMAC-SHA256 under a secret the operator holds. The secret is 32 random bytes in `pseudonym.key` in the CI home (mode 0600, never a link), created by the first attempt or the first `nself ci artifacts sign` and never published; a wrong-sized, group-readable or non-regular file fails the attempt or the signing instead of falling back to an unkeyed hash. A dictionary of host names cannot recover a builder id without it. Deleting the file gives every id a new pseudonym.
 
 **Revocation.** `run.RevokeNode` (and `attest.Revoker`) revoke every evidence key a node pinned or ever used, in one transaction, and quarantine the runs those keys signed. The call returns the gates, posted statuses and promoted releases the revoked evidence supported. It writes an `evidence.revoke` audit event and one `release.quarantine` event per promoted release, and re-posts each affected status as `error` with the reason `node.revoked`. `nself ci artifacts verify` reports a quarantined release as `quarantined` and exits 1; it reads the quarantine index from the coordinator store, so on a machine without one it cannot know and reports nothing. A node revoked with `nodes revoke` (registry state `revoked`) or by `RevokeNode` no longer verifies new evidence; a key pinned for it later is refused too.
 
